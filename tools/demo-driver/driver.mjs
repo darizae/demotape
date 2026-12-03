@@ -20,7 +20,9 @@ import { chromium } from "playwright";
 import { execFile, execFileSync } from "node:child_process";
 import { caretOffsetInElement } from "./caret.mjs";
 import { FramesCapture } from "./frames-capture.mjs";
-import { readFileSync, writeFileSync, existsSync, appendFileSync, statSync, readdirSync, mkdirSync, mkdtempSync } from "node:fs";
+import { prepareReview } from "./external-review.mjs";
+import { synthesizeLocal, scriptSrt } from "./local-speech.mjs";
+import { readFileSync, writeFileSync, existsSync, appendFileSync, statSync, readdirSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve, dirname } from "node:path";
@@ -29,6 +31,7 @@ import { fileURLToPath } from "node:url";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const CONTROL_JSON = join(homedir(), "Movies", "DemoTape", ".demotape", "control.json");
 const LOG_FILE = join(__dirname, "driver.log");
+let persistLog = true;
 
 // One shared, content-addressed narration cache for EVERY path that synthesizes speech.
 //
@@ -75,7 +78,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function log(...a) {
   const line = `[${new Date().toISOString()}] ${a.join(" ")}`;
   console.log("[demo-driver]", ...a);
-  try { appendFileSync(LOG_FILE, line + "\n"); } catch {}
+  if (persistLog) { try { appendFileSync(LOG_FILE, line + "\n"); } catch {} }
 }
 
 function loadConfig() {
@@ -106,7 +109,21 @@ function loadConfig() {
   cfg.actionLeadFraction = cfg.actionLeadFraction ?? 0.7;
   cfg.tailMs = cfg.tailMs ?? 1600;   // extra recording after the last line so it's never clipped
   cfg.maxAttempts = cfg.maxAttempts ?? 2;
-  cfg.verify = cfg.verify !== false;
+  if (![undefined, true, false, "external"].includes(cfg.verify)) throw new Error("Invalid verify mode");
+  cfg.verificationMode = cfg.verify === "external" ? "external" : cfg.verify === false ? "off" : "provider";
+  cfg.verify = cfg.verificationMode !== "off";
+  if (cfg.verificationMode === "external") {
+    if (cfg.capture !== "frames") throw new Error("External review requires capture: frames");
+    process.umask(0o077);
+    persistLog = false; // Do not write private app URLs/selectors to the repository log.
+    cfg.speechBackend ??= "macos";
+    if (!["macos", "local"].includes(cfg.speechBackend)) throw new Error("External review requires local speech");
+    cfg.maxAttempts = 1; // Never repeat stateful operations after recording.
+    cfg.reviewHoldMs ??= 2600;
+    if (!Number.isFinite(cfg.reviewHoldMs) || cfg.reviewHoldMs < 0 || cfg.reviewHoldMs > 10000)
+      throw new Error("reviewHoldMs must be between 0 and 10000");
+    cfg.openVideo = false;
+  }
   cfg.demotapeBin = cfg.demotapeBin
     ? resolve(cfg.demotapeBin)
     : resolve(__dirname, "..", "..", ".build", "release", "DemoTape");
@@ -118,6 +135,17 @@ function loadConfig() {
   if (!Array.isArray(cfg.scenes) || cfg.scenes.length === 0) {
     const say = cfg.narration || (cfg.narrationFile ? readFileSync(resolve(cfg.narrationFile), "utf8") : "");
     cfg.scenes = [{ say, steps: cfg.steps || [] }];
+  }
+  if (cfg.verificationMode === "external") {
+    const nonempty = v => typeof v === "string" && v.trim().length > 0;
+    const validExpect = e => e && typeof e === "object" && !Array.isArray(e) &&
+      Object.keys(e).every(k => ["urlContains", "visible", "text", "value", "timeout"].includes(k)) &&
+      Object.keys(e).some(k => ["urlContains", "visible", "text", "value"].includes(k)) &&
+      ["urlContains", "visible", "text"].every(k => !(k in e) || nonempty(e[k])) &&
+      (!("timeout" in e) || (Number.isFinite(e.timeout) && e.timeout > 0 && e.timeout <= 60000)) &&
+      (!("value" in e) || (e.value && nonempty(e.value.selector) && typeof e.value.is === "string"));
+    if (!cfg.scenes.length || cfg.scenes.some(s => !nonempty(s.say) || !validExpect(s.expect)))
+      throw new Error("External review requires narration and an assertion for every scene");
   }
   return { cfg, path };
 }
@@ -808,7 +836,7 @@ async function runStep(page, step, cfg) {
         if (det) det.open = true;
       }, step.selector); break;
     case "narrate": break;
-    default: log("unknown step:", JSON.stringify(step));
+    default: throw new Error("Unknown step: " + step.action);
   }
   await sleep(wait);
 }
@@ -827,15 +855,17 @@ async function checkExpect(page, expect) {
     // field's value, so typing scenes use `value: { selector, is }`.
     if (expect.value) {
       const { selector, is } = expect.value;
+      if (typeof selector !== "string" || typeof is !== "string")
+        return { ok: false, reason: "value assertion requires selector and expected string" };
       const want = (is ?? "").trim();
       const deadline = Date.now() + (expect.timeout ?? 8000);
-      let got = "";
+      let got;
       while (Date.now() < deadline) {
-        got = (await page.locator(selector).first().inputValue().catch(() => "")).trim();
+        got = (await page.locator(selector).first().inputValue({ timeout: Math.max(1, deadline - Date.now()) })).trim();
         if (got === want) break;
         await sleep(150);
       }
-      if (got !== want) return { ok: false, reason: `value of ${selector} is "${got.slice(0, 48)}"` };
+      if (got !== want) return { ok: false, reason: `value of ${selector} is "${(got ?? "").slice(0, 48)}"` };
     }
     return { ok: true, reason: "ok" };
   } catch (e) { return { ok: false, reason: (e.message || "assertion failed").split("\n")[0] }; }
@@ -897,7 +927,11 @@ async function runOnce(cfg, scenes) {
   let framesDir = null;
   if (useFrames) {
     // No app, no permission: capture the page itself and write the sidecar ourselves.
-    framesDir = mkdtempSync(join(tmpdir(), "demotape-frames-"));
+    if (cfg.verificationMode === "external") {
+      const root = join(homedir(), "Movies", "DemoTape");
+      mkdirSync(root, { recursive: true, mode: 0o700 });
+      framesDir = mkdtempSync(join(root, "review-"));
+    } else framesDir = mkdtempSync(join(tmpdir(), "demotape-frames-"));
     framesCapture = new FramesCapture({
       page,
       viewport: { width: Math.round(width), height: Math.round(height) },
@@ -922,7 +956,7 @@ async function runOnce(cfg, scenes) {
   for (const [idx, sc] of scenes.entries()) {
     const at = (Date.now() - recordStart) / 1000;
     const dur = sc.dur || 0.6;
-    if (sc.clip) clips.push({ audio: sc.clip, at, say: sc.say || "" });
+    if (sc.clip) clips.push({ audio: sc.clip, at, say: sc.say || "", duration: dur });
     const steps = sc.steps || [];
     const hasAction = steps.some((s) => !["wait", "narrate"].includes(s.action));
     log(`scene ${idx} @ ${at.toFixed(1)}s (line ${dur.toFixed(1)}s${hasAction ? ", action" : ""})`);
@@ -945,14 +979,24 @@ async function runOnce(cfg, scenes) {
     const after = hasCommit ? steps.slice(firstCommit) : [];
     for (const step of before) {
       log("  reveal:", step.action, step.selector || step.url || step.ms || step.y || "");
-      try { await runStep(page, step, cfg); } catch (e) { log("  step failed:", e.message); }
+      try { await runStep(page, step, cfg); } catch (e) {
+        log("  step failed:", e.message);
+        assertions.push({ scene: idx, ok: false, reason: "Step failed: " + step.action });
+        aborted = true; break;
+      }
     }
+    if (aborted) break;
     if (hasCommit) await sleep(Math.max(0, dur * 1000 * lead));
     for (const step of after) {
       log(`  ${COMMIT.has(step.action) ? "commit" : "then"}:`, step.action,
           step.selector || step.url || step.ms || "");
-      try { await runStep(page, step, cfg); } catch (e) { log("  step failed:", e.message); }
+      try { await runStep(page, step, cfg); } catch (e) {
+        log("  step failed:", e.message);
+        assertions.push({ scene: idx, ok: false, reason: "Step failed: " + step.action });
+        aborted = true; break;
+      }
     }
+    if (aborted) break;
     if (hasCommit) { try { await page.waitForLoadState("load", { timeout: 15000 }); } catch {} }
 
     if (sc.expect) {
@@ -972,7 +1016,16 @@ async function runOnce(cfg, scenes) {
       await sleep(rem * 1000);
     }
     // The scene's settled state is on screen now (end of scene) — photograph here for verification.
-    verifyScenes.push({ at: Math.max(at, (Date.now() - recordStart) / 1000 - 0.5), say: sc.say || "" });
+    if (cfg.verificationMode === "external") {
+      // Let the zoom settle after the action, so the reviewer can see the outcome in context.
+      if (hasAction) await sleep(cfg.reviewHoldMs);
+      // A screenshot anchors the actual settled page even if the screencast dropped the last paint.
+      const settled = await framesCapture.checkpoint();
+      await sleep(650);
+      verifyScenes.push({ at: settled + 0.25, say: sc.say || "" });
+    } else {
+      verifyScenes.push({ at: Math.max(at, (Date.now() - recordStart) / 1000 - 0.5), say: sc.say || "" });
+    }
   }
 
   if (!aborted) await sleep(cfg.tailMs);   // tail so the final line is never clipped
@@ -1016,7 +1069,12 @@ async function runOnce(cfg, scenes) {
       const out = execFileSync(cfg.demotapeBin, ["--voiceover-timeline", styled, spec], { encoding: "utf8" });
       const m = out.match(/voiceover:\s*(.+)/);
       if (m) finalPath = m[1].trim();
-    } catch (e) { log("voiceover-timeline failed (keeping styled):", e.message); }
+      if (cfg.verificationMode === "external" && (!m || out.includes("fit warning:")))
+        throw new Error("Narration missing or out of sync");
+    } catch (e) {
+      if (cfg.verificationMode === "external") throw e;
+      log("voiceover-timeline failed (keeping styled):", e.message);
+    }
     // Persist the timeline so the voice can be swapped later without re-recording (revoice mode).
     try {
       writeFileSync(join(dirname(styled), "timeline.json"),
@@ -1024,10 +1082,22 @@ async function runOnce(cfg, scenes) {
     } catch {}
   }
 
+  if (cfg.scriptCaptions) {
+    const srt = join(dirname(styled), "captions.srt");
+    writeFileSync(srt, scriptSrt(clips), { flag: "wx", mode: 0o600 });
+    const output = execFileSync(cfg.demotapeBin, ["--burn", finalPath, "clean", "--srt", srt], { encoding: "utf8" });
+    const match = output.match(/burned:\s*(.+)/);
+    if (!match) throw new Error("Caption render failed");
+    finalPath = match[1].trim();
+  }
   // Verify the render semantically (vision model checks each scene's frame vs its line).
   let verify = null;
   let verifyUnavailable = null;   // set when the gate could not run at all (e.g. a 429)
-  if (cfg.verify) {
+  let reviewRequest = null;
+  if (cfg.verificationMode === "external") {
+    reviewRequest = await prepareReview(cfg.demotapeBin, finalPath, verifyScenes);
+    verifyUnavailable = "Waiting for external reviewer";
+  } else if (cfg.verify) {
     // Keep the spec BESIDE the recording, not just in a temp file. When the gate can't run (a rate
     // limit), the honest advice is "re-run just the gate later" — which is useless if the moments it
     // photographs are gone. These are the SETTLED moments (near the end of each scene, after its
@@ -1061,11 +1131,11 @@ async function runOnce(cfg, scenes) {
     if (verify) for (const s of verify.scenes) log(`  verify @${s.at.toFixed(1)}s: ${s.verdict.toUpperCase()} — ${s.reason}`);
   }
 
-  const assertionsOk = assertions.every((a) => a.ok);
+  const assertionsOk = (cfg.verificationMode !== "external" || assertions.length > 0) && assertions.every((a) => a.ok);
   // Three distinct outcomes, not two: verified, contradicted, and unjudged.
-  const verifyOk = !cfg.verify || (verify && verify.pass);
-  return { styled, finalPath, assertions, assertionsOk, verify, verifyOk,
-           verifyUnavailable, ok: assertionsOk && verifyOk };
+  const verifyOk = cfg.verify && verify ? verify.pass === true : null;
+  return { styled, finalPath, assertions, assertionsOk, verify, verifyOk, reviewRequest,
+           verifyUnavailable, ok: assertionsOk && (!cfg.verify || verifyOk === true) };
 }
 
 // Swap the voice on an already-recorded, scene-synced demo — no re-recording. Reuses the saved
@@ -1283,7 +1353,11 @@ async function main() {
   if (process.argv.includes("--rehearse")) { await rehearse(cfg); return; }
 
   // Synthesize each scene's line once (reused across retry attempts).
+  if (cfg.verificationMode === "external" && !existsSync(cfg.demotapeBin))
+    throw new Error("DemoTape CLI is not built");
   if (existsSync(cfg.demotapeBin)) {
+    const localDir = cfg.speechBackend ? mkdtempSync(join(tmpdir(), "dt-local-speech-")) : null;
+    if (localDir) process.on("exit", () => rmSync(localDir, { recursive: true, force: true }));
     let synthFailures = 0;
     for (const [idx, sc] of cfg.scenes.entries()) {
       const say = (sc.say || "").trim();
@@ -1292,13 +1366,17 @@ async function main() {
         // Cache by (voice, text): reused across retry attempts AND later re-lays (revoice/narrate),
         // so a demo's original narration is never paid for twice. stderr is captured so a real API
         // reason (e.g. ElevenLabs quota) is visible below, not hidden.
-        const { mp3, cached } = synthesizeCached(cfg.demotapeBin, cfg.voiceId, say);
+        const { mp3, cached } = localDir
+          ? { mp3: synthesizeLocal(cfg.demotapeBin, cfg.speechBackend, cfg.voiceId, say, localDir, idx), cached: false }
+          : synthesizeCached(cfg.demotapeBin, cfg.voiceId, say);
         sc.clip = mp3; sc.dur = measureDuration(mp3);
+        if (cfg.verificationMode === "external" && !(sc.dur > 0)) throw new Error("Missing audio duration");
         log(`scene ${idx}: ${sc.dur.toFixed(1)}s${cached ? " (cached)" : ""}`);
       } catch (e) {
         const detail = ((e.stderr || "") + (e.message || "")).trim();
         log(`scene ${idx} tts failed: ${detail.split("\n")[0]}`);
         synthFailures++;
+        if (cfg.verificationMode === "external") throw new Error("Local narration failed for scene " + idx);
         // Out of ElevenLabs credits: no later scene will succeed either. Stop now with a clear,
         // actionable message instead of producing a half-narrated take that burns the last credits.
         if (/quota_exceeded|quota of|credits remaining|insufficient/i.test(detail)) {
@@ -1324,12 +1402,15 @@ async function main() {
     log(`=== attempt ${attempt}/${cfg.maxAttempts} ===`);
     try { result = await runOnce(cfg, cfg.scenes); }
     catch (e) { log("attempt error:", e.message); continue; }
-    if (result.ok) { log("PASS — output matches the script"); break; }
+    if (result.ok) { log(cfg.verify ? "PASS — output matches the script" : "Assertions passed — visual review disabled"); break; }
     // An unjudged run is not a failed one. Retrying a take because the provider rate-limited the
     // vision gate wastes minutes and a paid re-synthesis, and can't fix anything.
     if (result.assertionsOk && result.verifyUnavailable) {
-      log(`INCONCLUSIVE — every assertion passed, but the vision gate could not run: ${result.verifyUnavailable}`);
-      log("Review the video by hand, or re-run just the gate later.");
+      if (result.reviewRequest) log("PENDING REVIEW:", result.reviewRequest.path);
+      else {
+        log(`INCONCLUSIVE — every assertion passed, but the vision gate could not run: ${result.verifyUnavailable}`);
+        log("Review the video by hand, or re-run just the gate later.");
+      }
       break;
     }
     log(`FAIL — assertions:${result.assertionsOk} verify:${result.verifyOk}${attempt < cfg.maxAttempts ? " — retrying" : ""}`);
@@ -1339,19 +1420,25 @@ async function main() {
 
   // Write a verification report next to the video (the "test report").
   const report = {
-    ok: result.ok, assertionsOk: result.assertionsOk, verifyOk: result.verifyOk,
+    ok: result.ok, assertionsOk: result.assertionsOk, verifyOk: cfg.verify ? result.verifyOk : null,
+    verificationMode: cfg.verificationMode,
+    outcome: !result.assertionsOk ? "unverified" : result.reviewRequest ? "pending_review" :
+      !cfg.verify ? "assertions_only" : result.verifyOk ? "verified" : result.verifyUnavailable ? "inconclusive" : "unverified",
+    reviewRequestSha256: result.reviewRequest?.sha256 ?? null,
     // Recorded explicitly so a reader can tell "the gate said no" from "the gate never ran".
     verifyUnavailable: result.verifyUnavailable ?? null,
     assertions: result.assertions, verify: result.verify, video: result.finalPath,
   };
   const reportPath = join(dirname(result.finalPath), "demo-report.json");
-  try { writeFileSync(reportPath, JSON.stringify(report, null, 2)); log("report:", reportPath); } catch {}
+  writeFileSync(reportPath, JSON.stringify(report, null, 2), { mode: 0o600 });
+  log("report:", reportPath);
 
-  const label = result.ok ? "final (verified):"
+  const label = result.ok ? (cfg.verify ? "final (verified):" : "final (assertions only):")
+    : result.reviewRequest ? "final (pending external review):"
     : result.assertionsOk && result.verifyUnavailable ? "final (assertions passed, gate unjudged — review):"
     : "final (UNVERIFIED — review):";
   log(label, result.finalPath);
-  execFile("/usr/bin/open", [result.finalPath]);
+  if (cfg.openVideo !== false) execFile("/usr/bin/open", [result.finalPath]);
   // Exit 3 for "unjudged" so a script can tell it apart from a genuine mismatch (2).
   process.exit(result.ok ? 0 : (result.assertionsOk && result.verifyUnavailable ? 3 : 2));
 }

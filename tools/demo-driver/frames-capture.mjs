@@ -101,6 +101,19 @@ export class FramesCapture {
     this.log(`frames capture started (${this.viewport.width}x${this.viewport.height} @${this.fps}fps)`);
   }
 
+  // The CDP rate cap can drop the last repaint (e.g. a success notification after a click).
+  // Capture an explicit settled screenshot so the recorded timeline contains the observed state.
+  // This is an actual page capture, not a reconstruction or a change to the page.
+  async checkpoint() {
+    if (this.stopped) throw new Error("Capture not running");
+    const data = await this.page.screenshot({ type: "jpeg", quality: this.quality, timeout: 8000 });
+    const t = this.now();
+    const name = "settled-" + String(this.frames.length).padStart(6, "0") + ".jpg";
+    writeFileSync(join(this.framesDir, name), data, { flag: "wx" });
+    this.frames.push({ path: "frames/" + name, t: Number(t.toFixed(4)) });
+    return t;
+  }
+
   // ── Event recording ───────────────────────────────────────────────────────
   // Coordinates arrive in CSS pixels relative to the viewport (in headless Chromium screen coords
   // and viewport coords coincide, so the driver's existing measurement code needs no changes) and are

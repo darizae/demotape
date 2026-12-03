@@ -248,6 +248,10 @@ Or more simply:
 You get a `…voiceover.mp4` and a `demo-report.json` with a per-scene verdict. In the app it's the
 first menu item: **Let Your Coding Agent Record a Demo…**
 
+For an active human or ChatGPT/LCP reviewer without a separate vision API, the fork also offers
+an opt-in [external review workflow](docs/external-review.md): local narration and script captions,
+headless recording, and a hash-bound frame review handoff.
+
 Driving the driver directly:
 
 ```bash

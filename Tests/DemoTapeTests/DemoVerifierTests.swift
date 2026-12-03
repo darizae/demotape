@@ -8,6 +8,12 @@ final class DemoVerifierTests: XCTestCase {
         XCTAssertEqual(DemoVerifier.parseVerdict("```json\n{\"verdict\":\"fail\",\"reason\":\"error page\"}\n```").verdict, "fail")
     }
 
+    func testParseVerdictRejectsMisleadingPassSubstring() {
+        for verdict in ["not pass", "passable", "bypass", "failed to pass"] {
+            XCTAssertEqual(DemoVerifier.parseVerdict("{\"verdict\":\"\(verdict)\",\"reason\":\"not proven\"}").verdict, "fail")
+        }
+    }
+
     func testParseVerdictReason() {
         XCTAssertEqual(DemoVerifier.parseVerdict("{\"verdict\":\"fail\",\"reason\":\"blank screen\"}").reason, "blank screen")
     }

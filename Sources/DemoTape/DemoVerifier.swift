@@ -53,7 +53,7 @@ enum DemoVerifier {
         guard let raw = try? JSONDecoder().decode(Raw.self, from: data) else {
             return ("fail", "unparseable verdict")
         }
-        let v = (raw.verdict ?? "").lowercased().contains("pass") ? "pass" : "fail"
+        let v = (raw.verdict ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "pass" ? "pass" : "fail"
         return (v, raw.reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
     }
 
