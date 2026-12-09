@@ -31,6 +31,12 @@ cd tools/demo-driver
 npm install            # also downloads the Chromium build (postinstall)
 ```
 
+For the optional caption-fit Python checker, use Python 3.11+ and install its dependencies:
+
+```bash
+python3 -m pip install -r requirements.txt
+```
+
 ## Run
 
 ```bash
